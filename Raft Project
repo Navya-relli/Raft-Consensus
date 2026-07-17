@@ -1,0 +1,546 @@
+import json
+import os
+import random
+import socket
+import sys
+import tempfile
+import threading
+import time
+import xmlrpc.client
+from socketserver import ThreadingMixIn
+from xmlrpc.server import SimpleXMLRPCServer
+FOLLOWER, CANDIDATE, LEADER = ('follower', 'candidate', 'leader')
+ELECTION_TIMEOUT_MIN = 1.2
+ELECTION_TIMEOUT_MAX = 2.4
+HEARTBEAT_INTERVAL = 0.35
+RPC_TIMEOUT = 1.0
+SNAPSHOT_THRESHOLD = 40
+
+class Persister:
+
+    def __init__(self, node_id, data_dir):
+        os.makedirs(data_dir, exist_ok=True)
+        self.state_path = os.path.join(data_dir, f'node-{node_id}-state.json')
+        self.snapshot_path = os.path.join(data_dir, f'node-{node_id}-snapshot.json')
+
+    def save_state(self, current_term, voted_for, log):
+        self._atomic_write(self.state_path, {'current_term': current_term, 'voted_for': voted_for, 'log': log})
+
+    def load_state(self):
+        if not os.path.exists(self.state_path):
+            return {'current_term': 0, 'voted_for': None, 'log': []}
+        with open(self.state_path, 'r') as f:
+            return json.load(f)
+
+    def save_snapshot(self, last_included_index, last_included_term, kv_data):
+        self._atomic_write(self.snapshot_path, {'last_included_index': last_included_index, 'last_included_term': last_included_term, 'kv_data': kv_data})
+
+    def load_snapshot(self):
+        if not os.path.exists(self.snapshot_path):
+            return {'last_included_index': 0, 'last_included_term': 0, 'kv_data': {}}
+        with open(self.snapshot_path, 'r') as f:
+            return json.load(f)
+
+    @staticmethod
+    def _atomic_write(path, payload):
+        directory = os.path.dirname(path)
+        fd, tmp_path = tempfile.mkstemp(dir=directory)
+        try:
+            with os.fdopen(fd, 'w') as f:
+                json.dump(payload, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
+
+class KVStateMachine:
+
+    def __init__(self, initial_data=None):
+        self._data = dict(initial_data or {})
+        self._lock = threading.Lock()
+
+    def apply(self, command):
+        op = command.get('op')
+        key = command.get('key')
+        with self._lock:
+            if op == 'put':
+                self._data[key] = command.get('value')
+                return {'ok': True}
+            elif op == 'get':
+                return {'ok': True, 'value': self._data.get(key)}
+            elif op == 'delete':
+                existed = key in self._data
+                self._data.pop(key, None)
+                return {'ok': True, 'existed': existed}
+            elif op == 'noop':
+                return {'ok': True}
+            else:
+                return {'ok': False, 'error': f'unknown op {op}'}
+
+    def snapshot(self):
+        with self._lock:
+            return dict(self._data)
+
+    def restore(self, data):
+        with self._lock:
+            self._data = dict(data)
+
+    def get_direct(self, key):
+        with self._lock:
+            return self._data.get(key)
+
+class RaftNode:
+
+    def __init__(self, node_id, peers, data_dir):
+        self.id = node_id
+        self.peers = peers
+        self.other_ids = [p for p in peers if p != node_id]
+        self.persister = Persister(node_id, data_dir)
+        self.state_machine = KVStateMachine()
+        self.lock = threading.RLock()
+        saved = self.persister.load_state()
+        self.current_term = saved['current_term']
+        self.voted_for = saved['voted_for']
+        self.log = saved['log']
+        snap = self.persister.load_snapshot()
+        self.last_included_index = snap['last_included_index']
+        self.last_included_term = snap['last_included_term']
+        if snap['kv_data']:
+            self.state_machine.restore(snap['kv_data'])
+        self.commit_index = self.last_included_index
+        self.last_applied = self.last_included_index
+        self.role = FOLLOWER
+        self.leader_id = None
+        self.last_heartbeat = time.time()
+        self.election_timeout = self._random_timeout()
+        self.next_index = {}
+        self.match_index = {}
+        self.pending = {}
+        self._stop = False
+        self._rpc_clients = {}
+
+    def _random_timeout(self):
+        return random.uniform(ELECTION_TIMEOUT_MIN, ELECTION_TIMEOUT_MAX)
+
+    def _log_pos(self, absolute_index):
+        return absolute_index - self.last_included_index - 1
+
+    def _entry_at(self, absolute_index):
+        pos = self._log_pos(absolute_index)
+        if 0 <= pos < len(self.log):
+            return self.log[pos]
+        return None
+
+    def _last_log_index(self):
+        if self.log:
+            return self.log[-1]['index']
+        return self.last_included_index
+
+    def _last_log_term(self):
+        if self.log:
+            return self.log[-1]['term']
+        return self.last_included_term
+
+    def _persist(self):
+        self.persister.save_state(self.current_term, self.voted_for, self.log)
+
+    def start_background_threads(self):
+        threading.Thread(target=self._election_loop, daemon=True).start()
+        threading.Thread(target=self._apply_loop, daemon=True).start()
+        threading.Thread(target=self._heartbeat_loop, daemon=True).start()
+
+    def stop(self):
+        self._stop = True
+
+    def _election_loop(self):
+        while not self._stop:
+            time.sleep(0.05)
+            with self.lock:
+                if self.role == LEADER:
+                    continue
+                if time.time() - self.last_heartbeat >= self.election_timeout:
+                    self._start_election()
+
+    def _start_election(self):
+        self.role = CANDIDATE
+        self.current_term += 1
+        self.voted_for = self.id
+        self._persist()
+        self.last_heartbeat = time.time()
+        self.election_timeout = self._random_timeout()
+        term_started = self.current_term
+        last_log_index = self._last_log_index()
+        last_log_term = self._last_log_term()
+        votes = {self.id}
+        vote_lock = threading.Lock()
+
+        def request_vote_from(peer_id):
+            args = {'term': term_started, 'candidate_id': self.id, 'last_log_index': last_log_index, 'last_log_term': last_log_term}
+            reply = self._call(peer_id, 'request_vote', args)
+            if reply is None:
+                return
+            with self.lock:
+                if reply['term'] > self.current_term:
+                    self._become_follower(reply['term'])
+                    return
+                if self.role == CANDIDATE and self.current_term == term_started and reply.get('vote_granted'):
+                    with vote_lock:
+                        votes.add(peer_id)
+                        if len(votes) * 2 > len(self.peers):
+                            self._become_leader(term_started)
+        for peer_id in self.other_ids:
+            threading.Thread(target=request_vote_from, args=(peer_id,), daemon=True).start()
+
+    def _become_follower(self, term):
+        self.current_term = term
+        self.role = FOLLOWER
+        self.voted_for = None
+        self._persist()
+        self.last_heartbeat = time.time()
+
+    def _become_leader(self, term_started):
+        if self.role != CANDIDATE or self.current_term != term_started:
+            return
+        self.role = LEADER
+        self.leader_id = self.id
+        last_idx = self._last_log_index()
+        self.next_index = {p: last_idx + 1 for p in self.other_ids}
+        self.match_index = {p: 0 for p in self.other_ids}
+        self._append_command_locked({'op': 'noop'})
+
+    def _heartbeat_loop(self):
+        while not self._stop:
+            time.sleep(HEARTBEAT_INTERVAL)
+            with self.lock:
+                is_leader = self.role == LEADER
+            if is_leader:
+                self._replicate_to_all()
+
+    def _replicate_to_all(self):
+        for peer_id in self.other_ids:
+            threading.Thread(target=self._replicate_to_peer, args=(peer_id,), daemon=True).start()
+
+    def _replicate_to_peer(self, peer_id):
+        with self.lock:
+            if self.role != LEADER:
+                return
+            term = self.current_term
+            next_idx = self.next_index.get(peer_id, self._last_log_index() + 1)
+            if next_idx <= self.last_included_index:
+                snap_args = {'term': term, 'leader_id': self.id, 'last_included_index': self.last_included_index, 'last_included_term': self.last_included_term, 'kv_data': self.state_machine.snapshot()}
+                do_snapshot = True
+            else:
+                do_snapshot = False
+                prev_log_index = next_idx - 1
+                prev_entry = self._entry_at(prev_log_index)
+                prev_log_term = prev_entry['term'] if prev_entry else self.last_included_term if prev_log_index == self.last_included_index else 0
+                entries = [e for e in self.log if e['index'] >= next_idx]
+                args = {'term': term, 'leader_id': self.id, 'prev_log_index': prev_log_index, 'prev_log_term': prev_log_term, 'entries': entries, 'leader_commit': self.commit_index}
+        if do_snapshot:
+            reply = self._call(peer_id, 'install_snapshot', snap_args)
+            if reply is None:
+                return
+            with self.lock:
+                if reply['term'] > self.current_term:
+                    self._become_follower(reply['term'])
+                    return
+                self.next_index[peer_id] = self.last_included_index + 1
+                self.match_index[peer_id] = self.last_included_index
+            return
+        reply = self._call(peer_id, 'append_entries', args)
+        if reply is None:
+            return
+        with self.lock:
+            if reply['term'] > self.current_term:
+                self._become_follower(reply['term'])
+                return
+            if self.role != LEADER or self.current_term != term:
+                return
+            if reply['success']:
+                if entries:
+                    self.match_index[peer_id] = entries[-1]['index']
+                    self.next_index[peer_id] = entries[-1]['index'] + 1
+                self._advance_commit_index()
+            else:
+                conflict_index = reply.get('conflict_index')
+                conflict_term = reply.get('conflict_term')
+                if conflict_term is not None:
+                    idx = None
+                    for e in reversed(self.log):
+                        if e['term'] == conflict_term:
+                            idx = e['index']
+                            break
+                    self.next_index[peer_id] = idx + 1 if idx else max(1, conflict_index)
+                else:
+                    self.next_index[peer_id] = max(1, conflict_index or next_idx - 1)
+
+    def _advance_commit_index(self):
+        for n in range(self._last_log_index(), self.commit_index, -1):
+            entry = self._entry_at(n)
+            if entry is None or entry['term'] != self.current_term:
+                continue
+            count = 1
+            for peer_id in self.other_ids:
+                if self.match_index.get(peer_id, 0) >= n:
+                    count += 1
+            if count * 2 > len(self.peers):
+                self.commit_index = n
+                break
+
+    def _apply_loop(self):
+        while not self._stop:
+            time.sleep(0.02)
+            with self.lock:
+                entries_to_apply = []
+                while self.last_applied < self.commit_index:
+                    self.last_applied += 1
+                    entry = self._entry_at(self.last_applied)
+                    if entry is not None:
+                        entries_to_apply.append(entry)
+                should_snapshot = len(self.log) > SNAPSHOT_THRESHOLD and self.commit_index > self.last_included_index
+            for entry in entries_to_apply:
+                result = self.state_machine.apply(entry['command'])
+                with self.lock:
+                    fut = self.pending.pop(entry['index'], None)
+                if fut is not None:
+                    fut['result'] = result
+                    fut['event'].set()
+            if should_snapshot:
+                self._take_snapshot()
+
+    def _take_snapshot(self):
+        with self.lock:
+            idx = self.commit_index
+            entry = self._entry_at(idx)
+            if entry is None:
+                if idx != self.last_included_index:
+                    return
+                term = self.last_included_term
+            else:
+                term = entry['term']
+            kv_data = self.state_machine.snapshot()
+            self.log = [e for e in self.log if e['index'] > idx]
+            self.last_included_index = idx
+            self.last_included_term = term
+            self.persister.save_snapshot(idx, term, kv_data)
+            self._persist()
+
+    def request_vote(self, args):
+        with self.lock:
+            if args['term'] > self.current_term:
+                self._become_follower(args['term'])
+            if args['term'] < self.current_term:
+                return {'term': self.current_term, 'vote_granted': False}
+            log_ok = args['last_log_term'] > self._last_log_term() or (args['last_log_term'] == self._last_log_term() and args['last_log_index'] >= self._last_log_index())
+            can_vote = self.voted_for in (None, args['candidate_id'])
+            if can_vote and log_ok:
+                self.voted_for = args['candidate_id']
+                self._persist()
+                self.last_heartbeat = time.time()
+                return {'term': self.current_term, 'vote_granted': True}
+            return {'term': self.current_term, 'vote_granted': False}
+
+    def append_entries(self, args):
+        with self.lock:
+            if args['term'] > self.current_term:
+                self._become_follower(args['term'])
+            if args['term'] < self.current_term:
+                return {'term': self.current_term, 'success': False}
+            self.role = FOLLOWER
+            self.leader_id = args['leader_id']
+            self.last_heartbeat = time.time()
+            prev_index = args['prev_log_index']
+            prev_term = args['prev_log_term']
+            if prev_index > self._last_log_index():
+                return {'term': self.current_term, 'success': False, 'conflict_index': self._last_log_index() + 1, 'conflict_term': None}
+            if prev_index == self.last_included_index:
+                prev_ok = prev_term == self.last_included_term
+            elif prev_index < self.last_included_index:
+                prev_ok = True
+            else:
+                entry = self._entry_at(prev_index)
+                prev_ok = entry is not None and entry['term'] == prev_term
+            if not prev_ok:
+                entry = self._entry_at(prev_index)
+                conflict_term = entry['term'] if entry else self.last_included_term
+                conflict_index = prev_index
+                for e in self.log:
+                    if e['term'] == conflict_term:
+                        conflict_index = e['index']
+                        break
+                return {'term': self.current_term, 'success': False, 'conflict_index': conflict_index, 'conflict_term': conflict_term}
+            for new_entry in args['entries']:
+                existing = self._entry_at(new_entry['index'])
+                if existing is not None and existing['term'] != new_entry['term']:
+                    pos = self._log_pos(new_entry['index'])
+                    self.log = self.log[:pos]
+                    existing = None
+                if existing is None:
+                    pos = self._log_pos(new_entry['index'])
+                    if pos == len(self.log):
+                        self.log.append(new_entry)
+                    elif pos < len(self.log):
+                        self.log[pos] = new_entry
+            self._persist()
+            if args['leader_commit'] > self.commit_index:
+                self.commit_index = min(args['leader_commit'], self._last_log_index())
+            return {'term': self.current_term, 'success': True}
+
+    def install_snapshot(self, args):
+        with self.lock:
+            if args['term'] > self.current_term:
+                self._become_follower(args['term'])
+            if args['term'] < self.current_term:
+                return {'term': self.current_term}
+            self.role = FOLLOWER
+            self.leader_id = args['leader_id']
+            self.last_heartbeat = time.time()
+            if args['last_included_index'] <= self.last_included_index:
+                return {'term': self.current_term}
+            self.state_machine.restore(args['kv_data'])
+            self.log = [e for e in self.log if e['index'] > args['last_included_index']]
+            self.last_included_index = args['last_included_index']
+            self.last_included_term = args['last_included_term']
+            self.commit_index = max(self.commit_index, self.last_included_index)
+            self.last_applied = max(self.last_applied, self.last_included_index)
+            self.persister.save_snapshot(self.last_included_index, self.last_included_term, args['kv_data'])
+            self._persist()
+            return {'term': self.current_term}
+
+    def client_request(self, args):
+        with self.lock:
+            if self.role != LEADER:
+                return {'success': False, 'leader_hint': self.leader_id, 'error': 'not leader'}
+            index = self._append_command_locked(args)
+            fut = {'event': threading.Event(), 'result': None}
+            self.pending[index] = fut
+        got = fut['event'].wait(timeout=3.0)
+        if not got:
+            with self.lock:
+                self.pending.pop(index, None)
+            return {'success': False, 'error': 'commit timeout'}
+        return {'success': True, 'result': fut['result']}
+
+    def _append_command_locked(self, command):
+        index = self._last_log_index() + 1
+        entry = {'term': self.current_term, 'index': index, 'command': command}
+        self.log.append(entry)
+        self._persist()
+        return index
+
+    def _get_client(self, peer_id):
+        if peer_id not in self._rpc_clients:
+            self._rpc_clients[peer_id] = xmlrpc.client.ServerProxy(self.peers[peer_id], allow_none=True)
+        return self._rpc_clients[peer_id]
+
+    def _call(self, peer_id, method, args):
+        try:
+            proxy = self._get_client(peer_id)
+            fn = getattr(proxy, method)
+            socket.setdefaulttimeout(RPC_TIMEOUT)
+            return fn(args)
+        except Exception:
+            return None
+
+    def status(self):
+        with self.lock:
+            return {'id': self.id, 'role': self.role, 'term': self.current_term, 'leader_id': self.leader_id, 'commit_index': self.commit_index, 'last_applied': self.last_applied, 'log_len': len(self.log), 'last_included_index': self.last_included_index}
+
+class ThreadingXMLRPCServer(ThreadingMixIn, SimpleXMLRPCServer):
+    daemon_threads = True
+
+class RaftRPCServer:
+
+    def __init__(self, node, host, port):
+        self.node = node
+        self.server = ThreadingXMLRPCServer((host, port), allow_none=True, logRequests=False)
+        self.server.register_function(node.request_vote, 'request_vote')
+        self.server.register_function(node.append_entries, 'append_entries')
+        self.server.register_function(node.install_snapshot, 'install_snapshot')
+        self.server.register_function(node.client_request, 'client_request')
+        self.server.register_function(node.status, 'status')
+        self._thread = None
+
+    def serve_forever(self):
+        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def shutdown(self):
+        self.server.shutdown()
+
+class KVClient:
+
+    def __init__(self, peers, timeout=1.0):
+        self.peers = peers
+        self.timeout = timeout
+        self._proxies = {nid: xmlrpc.client.ServerProxy(url, allow_none=True) for nid, url in peers.items()}
+        self._known_leader = None
+
+    def _try(self, node_id, args):
+        try:
+            socket.setdefaulttimeout(self.timeout)
+            return self._proxies[node_id].client_request(args)
+        except Exception:
+            return None
+
+    def _send(self, args, max_rounds=6):
+        order = ([self._known_leader] if self._known_leader else []) + list(self.peers)
+        tried = set()
+        for _ in range(max_rounds):
+            for node_id in order:
+                if node_id in tried or node_id is None:
+                    continue
+                tried.add(node_id)
+                reply = self._try(node_id, args)
+                if reply is None:
+                    continue
+                if reply.get('success'):
+                    self._known_leader = node_id
+                    return reply
+                hint = reply.get('leader_hint')
+                if hint:
+                    order = [hint] + [p for p in self.peers if p != hint]
+            tried = set()
+        return {'success': False, 'error': 'no leader found'}
+
+    def put(self, key, value):
+        return self._send({'op': 'put', 'key': key, 'value': value})
+
+    def get(self, key):
+        return self._send({'op': 'get', 'key': key})
+
+    def delete(self, key):
+        return self._send({'op': 'delete', 'key': key})
+
+def _load_peers(path):
+    peers = {}
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            node_id, host, port = line.split()
+            peers[node_id] = f'http://{host}:{port}'
+    return peers
+
+def _serve(node_id, port, peers_file, data_dir):
+    peers = _load_peers(peers_file)
+    node = RaftNode(node_id, peers, data_dir)
+    server = RaftRPCServer(node, '127.0.0.1', int(port))
+    server.serve_forever()
+    node.start_background_threads()
+    print(f'[{node_id}] listening on {port}, peers={list(peers)}', flush=True)
+    while True:
+        time.sleep(1)
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] != 'serve':
+        print('Usage: python3 raft_kv.py serve <node_id> <port> <peers_file> <data_dir>')
+        sys.exit(1)
+    _, _, node_id, port, peers_file, data_dir = sys.argv
+    _serve(node_id, port, peers_file, data_dir)
+if __name__ == '__main__':
+    main()
